@@ -1,0 +1,18 @@
+{
+  "name": "@h-wallet/mcp-server",
+  "version": "1.0.0",
+  "description": "H Wallet MCP Server — AI-powered Web3 trading via Claude Code. 20 tools bridging natural language to OKX DEX/CEX/Wallet.",
+  "main": "mcp-server.js",
+  "bin": {
+    "h-wallet-mcp": "./mcp-server.js"
+  },
+  "files": [
+    "mcp-server.js",
+    "README.md"
+  ],
+  "keywords": ["mcp", "claude", "web3", "okx", "trading", "ai-agent"],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0"
+  }
+}
