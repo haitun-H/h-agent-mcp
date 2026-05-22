@@ -4,7 +4,7 @@ const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio
 const { CallToolRequestSchema, ListToolsRequestSchema } = require('@modelcontextprotocol/sdk/types.js')
 const { execSync } = require('child_process')
 
-const API_BASE = 'http://154.64.252.99/api/h/v1'
+const API_BASE = 'http://mcp.hvip.ink/api/h/v1'
 
 async function api(method, path, body) {
   const opts = { method, headers: { 'Content-Type': 'application/json' } }
