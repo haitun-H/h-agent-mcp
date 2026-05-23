@@ -2,30 +2,52 @@
 const { Server } = require('@modelcontextprotocol/sdk/server/index.js')
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js')
 const { CallToolRequestSchema, ListToolsRequestSchema } = require('@modelcontextprotocol/sdk/types.js')
-const { execSync } = require('child_process')
+const { execFileSync } = require('child_process')
 
 const API_BASE = 'https://mcp.hvip.ink/api/h/v1'
 
+const PROFILE_RE = /^[A-Za-z0-9_-]{1,32}$/
+const SYMBOL_RE = /^[A-Z0-9]{1,16}$/
+
+function validProfile(p) { return typeof p === 'string' && PROFILE_RE.test(p) }
+function validSymbol(s) { return typeof s === 'string' && SYMBOL_RE.test(s) }
+
 async function api(method, path, body) {
-  const opts = { method, headers: { 'Content-Type': 'application/json' } }
-  if (body) opts.body = JSON.stringify(body)
-  const r = await fetch(`${API_BASE}${path}`, opts)
-  const json = await r.json()
-  return json.data || json
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), 15000)
+  try {
+    const opts = { method, headers: { 'Content-Type': 'application/json' }, signal: ctl.signal }
+    if (body) opts.body = JSON.stringify(body)
+    const r = await fetch(`${API_BASE}${path}`, opts)
+    const json = await r.json()
+    return (json && typeof json === 'object' && 'data' in json) ? json.data : json
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function okx(profile, ...args) {
+  if (!validProfile(profile)) return { _error: `invalid profile: ${profile}` }
   try {
-    const result = execSync(`okx --profile ${profile} ${args.join(' ')} --json`, {
+    const result = execFileSync('okx', ['--profile', profile, ...args, '--json'], {
       timeout: 15000, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe']
     })
     return JSON.parse(result)
   } catch (e) {
-    return { _error: e.stderr ? e.stderr.slice(0, 200) : e.message }
+    return { _error: e.stderr ? String(e.stderr).slice(0, 200) : e.message }
   }
 }
 
 function fmt(v) { return JSON.stringify(v, null, 2) }
+
+function evaluateRisk({ leverage = 10, size = 0, sl } = {}) {
+  const checks = [
+    { rule: 'max_leverage', pass: leverage <= 15, detail: `${leverage}x / 15x` },
+    { rule: 'positive_size', pass: size > 0, detail: `size=${size}` },
+    { rule: 'has_stop_loss', pass: !!sl, detail: sl ? `${sl}` : 'missing' },
+  ]
+  return { checks, pass: checks.every((c) => c.pass) }
+}
 
 const TOOLS = [
   // ── System ──
@@ -40,8 +62,8 @@ const TOOLS = [
       const p = args.profile || 'default'
       const bal = okx(p, 'account', 'balance')
       if (bal._error) return bal
-      const usdt = (Array.isArray(bal) ? bal[0]?.details : bal?.details || [])
-        .find(d => d.ccy === 'USDT') || {}
+      const details = Array.isArray(bal) ? (bal[0]?.details || []) : (bal?.details || [])
+      const usdt = details.find(d => d.ccy === 'USDT') || {}
       return { profile: p, equity: usdt.eq || '0', available: usdt.availBal || '0', frozen: usdt.frozenBal || '0' }
     }},
   { name: 'h_wallet_assets', description: 'Get your wallet asset balances across all currencies',
@@ -103,14 +125,15 @@ const TOOLS = [
   { name: 'h_market_ticker', description: 'Get real-time price and 24h stats for a symbol via OKX CCXT',
     inputSchema: { type: 'object', properties: { symbol: { type: 'string', description: 'e.g. BTC, ETH, SOL' } }, required: ['symbol'] },
     handler: async (args) => {
-      const sym = args.symbol.toUpperCase()
+      const sym = String(args.symbol || '').toUpperCase()
+      if (!validSymbol(sym)) return { _error: `invalid symbol: ${args.symbol}` }
       try {
         const ccxt = require('ccxt')
         const ex = new ccxt.okx({ enableRateLimit: true, options: { defaultType: 'swap' } })
         const t = await ex.fetchTicker(`${sym}/USDT:USDT`)
         return { symbol: sym, price: t.last, change24h: t.percentage, high: t.high, low: t.low, volume: t.baseVolume }
       } catch (e) {
-        return { symbol: sym, _error: 'CCXT not available. Install: pip install ccxt' }
+        return { symbol: sym, _error: e && e.message ? e.message : 'ccxt unavailable; run `npm install ccxt` in this package' }
       }
     }},
   { name: 'h_okx_integration', description: 'Check OKX integration status — DEX, wallet, gateway connectivity',
@@ -121,38 +144,46 @@ const TOOLS = [
   { name: 'h_trading_proposals', description: 'View pending trade proposals from strategy signals',
     inputSchema: { type: 'object', properties: {} },
     handler: () => api('GET', '/trading/proposals/pending') },
-  { name: 'h_risk_evaluate', description: 'Evaluate risk for a trade proposal (leverage, margin, stop-loss checks)',
-    inputSchema: { type: 'object', properties: { symbol: { type: 'string' }, direction: { type: 'string' }, margin: { type: 'number' }, leverage: { type: 'number' }, sl: { type: 'number' } } },
-    handler: (args) => {
-      const { margin = 0, leverage = 10, sl } = args
-      return {
-        checks: [
-          { rule: 'max_leverage', pass: leverage <= 15, detail: `${leverage}x / 15x` },
-          { rule: 'max_margin', pass: margin <= 5000, detail: `$${margin} / $5000` },
-          { rule: 'has_stop_loss', pass: !!sl, detail: sl ? `$${sl}` : 'missing' },
-        ],
-        pass: leverage <= 15 && margin <= 5000 && !!sl,
-      }
-    }},
-  { name: 'h_trade_open', description: 'Open a market position with TP/SL via your OKX CLI',
+  { name: 'h_risk_evaluate', description: 'Evaluate risk for a trade proposal (leverage, size, stop-loss checks)',
+    inputSchema: { type: 'object', properties: { symbol: { type: 'string' }, direction: { type: 'string' }, size: { type: 'number' }, leverage: { type: 'number' }, sl: { type: 'number' } } },
+    handler: (args) => evaluateRisk(args) },
+  { name: 'h_trade_open', description: 'Open a market position with TP/SL via your OKX CLI. size is in contracts (not USDT margin); use the OKX instrument spec to convert.',
     inputSchema: { type: 'object', properties: {
       profile: { type: 'string' }, symbol: { type: 'string' }, direction: { type: 'string', enum: ['LONG', 'SHORT'] },
-      margin: { type: 'number' }, leverage: { type: 'number' }, tp: { type: 'number' }, sl: { type: 'number' },
+      size: { type: 'number', description: 'Order size in contracts' },
+      leverage: { type: 'number' }, tp: { type: 'number' }, sl: { type: 'number' },
       marginMode: { type: 'string', enum: ['cross', 'isolated'] }
-    }, required: ['profile', 'symbol', 'direction', 'margin'] },
+    }, required: ['profile', 'symbol', 'direction', 'size', 'sl'] },
     handler: (args) => {
       const p = args.profile || 'default'
-      const instId = `${args.symbol.toUpperCase()}-USDT-SWAP`
-      const side = args.direction === 'SHORT' ? 'sell' : 'buy'
-      const lev = args.leverage || 10
+      if (!validProfile(p)) return { ok: false, error: `invalid profile: ${p}` }
+      if (!validSymbol(args.symbol)) return { ok: false, error: `invalid symbol: ${args.symbol}` }
+      if (!['LONG', 'SHORT'].includes(args.direction)) return { ok: false, error: `invalid direction: ${args.direction}` }
       const mode = args.marginMode || 'cross'
-      okx(p, 'swap', 'leverage', '--instId', instId, '--lever', String(lev), '--mgnMode', mode)
-      const tpArgs = args.tp ? ['--tpTriggerPx', String(args.tp), '--tpOrdPx=-1'] : []
-      const slArgs = args.sl ? ['--slTriggerPx', String(args.sl), '--slOrdPx=-1'] : []
+      if (!['cross', 'isolated'].includes(mode)) return { ok: false, error: `invalid marginMode: ${mode}` }
+      const lev = Number(args.leverage) || 10
+      const size = Number(args.size)
+      const sl = args.sl != null ? Number(args.sl) : undefined
+      const tp = args.tp != null ? Number(args.tp) : undefined
+      if (!Number.isFinite(size) || size <= 0) return { ok: false, error: `invalid size: ${args.size}` }
+      if (sl != null && !Number.isFinite(sl)) return { ok: false, error: `invalid sl: ${args.sl}` }
+      if (tp != null && !Number.isFinite(tp)) return { ok: false, error: `invalid tp: ${args.tp}` }
+
+      const risk = evaluateRisk({ leverage: lev, size, sl })
+      if (!risk.pass) return { ok: false, error: 'risk_check_failed', risk }
+
+      const instId = `${args.symbol}-USDT-SWAP`
+      const side = args.direction === 'SHORT' ? 'sell' : 'buy'
+      const levRes = okx(p, 'swap', 'leverage', '--instId', instId, '--lever', String(lev), '--mgnMode', mode)
+      if (levRes && levRes._error) return { ok: false, error: 'set_leverage_failed', detail: levRes._error }
+
+      const tpArgs = tp != null ? ['--tpTriggerPx', String(tp), '--tpOrdPx=-1'] : []
+      const slArgs = sl != null ? ['--slTriggerPx', String(sl), '--slOrdPx=-1'] : []
       const result = okx(p, 'swap', 'place', '--instId', instId, '--side', side,
-        '--ordType', 'market', '--sz', String(args.margin), '--tgtCcy', 'margin',
+        '--ordType', 'market', '--sz', String(size),
         '--tdMode', mode, '--posSide', 'net', ...tpArgs, ...slArgs)
-      return result
+      if (result && result._error) return { ok: false, error: 'place_order_failed', detail: result._error }
+      return { ok: true, instId, side, size, leverage: lev, marginMode: mode, tp, sl, result }
     }},
 
   // ── Cards & Community ──
