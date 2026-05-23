@@ -7,7 +7,7 @@ const { execFileSync } = require('child_process')
 const API_BASE = 'https://mcp.hvip.ink/api/h/v1'
 
 const PROFILE_RE = /^[A-Za-z0-9_-]{1,32}$/
-const SYMBOL_RE = /^[A-Z0-9]{1,16}$/
+const SYMBOL_RE = /^[A-Z0-9]{1,32}$/
 
 function validProfile(p) { return typeof p === 'string' && PROFILE_RE.test(p) }
 function validSymbol(s) { return typeof s === 'string' && SYMBOL_RE.test(s) }
@@ -32,7 +32,8 @@ function okx(profile, ...args) {
     const result = execFileSync('okx', ['--profile', profile, ...args, '--json'], {
       timeout: 15000, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe']
     })
-    return JSON.parse(result)
+    const parsed = JSON.parse(result)
+    return parsed !== null && typeof parsed === 'object' ? parsed : { _error: 'unexpected okx output' }
   } catch (e) {
     return { _error: e.stderr ? String(e.stderr).slice(0, 200) : e.message }
   }
@@ -41,12 +42,26 @@ function okx(profile, ...args) {
 function fmt(v) { return JSON.stringify(v, null, 2) }
 
 function evaluateRisk({ leverage = 10, size = 0, sl } = {}) {
+  const lev = Number(leverage)
+  const sz = Number(size)
+  const slNum = sl != null ? Number(sl) : undefined
+  if (!Number.isFinite(lev) || lev <= 0) return { checks: [{ rule: 'max_leverage', pass: false, detail: `invalid leverage: ${leverage}` }], pass: false }
+  if (!Number.isFinite(sz) || sz <= 0) return { checks: [{ rule: 'positive_size', pass: false, detail: `invalid size: ${size}` }], pass: false }
   const checks = [
-    { rule: 'max_leverage', pass: leverage <= 15, detail: `${leverage}x / 15x` },
-    { rule: 'positive_size', pass: size > 0, detail: `size=${size}` },
-    { rule: 'has_stop_loss', pass: !!sl, detail: sl ? `${sl}` : 'missing' },
+    { rule: 'max_leverage', pass: lev <= 15, detail: `${lev}x / 15x` },
+    { rule: 'positive_size', pass: sz > 0, detail: `size=${sz}` },
+    { rule: 'has_stop_loss', pass: slNum != null && Number.isFinite(slNum), detail: slNum != null ? `${slNum}` : 'missing' },
   ]
   return { checks, pass: checks.every((c) => c.pass) }
+}
+
+let _ccxt = null
+function getCcxt() {
+  if (!_ccxt) {
+    const ccxt = require('ccxt')
+    _ccxt = new ccxt.okx({ enableRateLimit: true, options: { defaultType: 'swap' } })
+  }
+  return _ccxt
 }
 
 const TOOLS = [
@@ -128,8 +143,7 @@ const TOOLS = [
       const sym = String(args.symbol || '').toUpperCase()
       if (!validSymbol(sym)) return { _error: `invalid symbol: ${args.symbol}` }
       try {
-        const ccxt = require('ccxt')
-        const ex = new ccxt.okx({ enableRateLimit: true, options: { defaultType: 'swap' } })
+        const ex = getCcxt()
         const t = await ex.fetchTicker(`${sym}/USDT:USDT`)
         return { symbol: sym, price: t.last, change24h: t.percentage, high: t.high, low: t.low, volume: t.baseVolume }
       } catch (e) {
@@ -175,14 +189,14 @@ const TOOLS = [
       const instId = `${args.symbol}-USDT-SWAP`
       const side = args.direction === 'SHORT' ? 'sell' : 'buy'
       const levRes = okx(p, 'swap', 'leverage', '--instId', instId, '--lever', String(lev), '--mgnMode', mode)
-      if (levRes && levRes._error) return { ok: false, error: 'set_leverage_failed', detail: levRes._error }
+      if (!levRes || levRes._error) return { ok: false, error: 'set_leverage_failed', detail: levRes?._error || 'unknown error' }
 
       const tpArgs = tp != null ? ['--tpTriggerPx', String(tp), '--tpOrdPx=-1'] : []
       const slArgs = sl != null ? ['--slTriggerPx', String(sl), '--slOrdPx=-1'] : []
       const result = okx(p, 'swap', 'place', '--instId', instId, '--side', side,
         '--ordType', 'market', '--sz', String(size),
         '--tdMode', mode, '--posSide', 'net', ...tpArgs, ...slArgs)
-      if (result && result._error) return { ok: false, error: 'place_order_failed', detail: result._error }
+      if (!result || result._error) return { ok: false, error: 'place_order_failed', detail: result?._error || 'unknown error' }
       return { ok: true, instId, side, size, leverage: lev, marginMode: mode, tp, sl, result }
     }},
 
