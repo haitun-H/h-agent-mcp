@@ -1,6 +1,6 @@
 # H Wallet MCP Server
 
-AI-powered Web3 trading via Claude Code. 22 tools bridging natural language to OKX DEX, CEX, and on-chain wallet operations.
+AI-powered Web3 trading via Claude Code. 20 tools bridging natural language to OKX DEX, CEX, and on-chain wallet operations.
 
 ## Install
 
@@ -20,7 +20,7 @@ cd h-agent-mcp && npm install && npm link
 - Node.js 18+
 - Claude Code or any MCP-compatible AI agent
 - (optional) OKX CLI for trading: `npm install -g @okx_ai/okx-trade-cli`
-- (optional) Python 3 + ccxt for real-time prices: `pip install ccxt`
+- (optional) ccxt for real-time prices: `npm install ccxt` inside this package
 
 ## Configure Claude Code
 
@@ -91,14 +91,13 @@ For npm global install:
 | `h_boost_campaigns` | Active campaigns (World Cup, DEX points) |
 | `h_boost_growth` | Community growth summary |
 
-### Skills & AI
+### Skills
 
 | Tool | Description |
 |------|-------------|
 | `h_skill_wrappers` | Available strategy skills |
 | `h_skill_runtime` | Skill runtime status |
 | `h_skill_invoke` | Invoke a strategy skill |
-| `h_ai_conversation` | Agent conversation history (your own) |
 
 ### System
 
